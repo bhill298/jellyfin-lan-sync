@@ -12,6 +12,9 @@ MAX_VIEWERS = 8
 PEER_TIMEOUT = 60 * 60
 ROOM_LIFETIME = 24 * 60 * 60
 MAX_ROOMS = 32
+# Keep an offline viewer's seat without making everyone wait for it.
+ACTIVE_WINDOW = 8
+BUFFER_TIMEOUT = 30
 ROOMS = {}
 CHANGED = threading.Condition()
 ENTRY = '/lan-sync/enter'
@@ -24,13 +27,45 @@ def seconds(value):
     return value
 
 
+def position(room, now):
+    elapsed = now - room['at'] if room['playing'] else 0
+    return min(room['duration'], room['pos'] + elapsed)
+
+
+def set_position(room, now, pos, play, synchronize):
+    # Freeze the clock at the new target. The sequence also identifies this
+    # round of readiness reports, so a previous seek cannot start playback.
+    waiting = set()
+    if play and synchronize:
+        waiting = {peer for peer, seen in room['peers'].items()
+                   if peer in room['sync'] and now - seen < ACTIVE_WINDOW}
+    room.update(pos=min(pos, room['duration']), at=now, seq=room['seq'] + 1,
+                playing=play and not waiting, waiting=waiting, timedOut=False)
+
+
+def check_ready(room, now):
+    if not room['waiting']:
+        return
+    room['waiting'].intersection_update(
+        key for key, seen in room['peers'].items() if now - seen < ACTIVE_WINDOW)
+    if not room['waiting']:
+        set_position(room, now, room['pos'], True, False)
+    elif now - room['at'] >= BUFFER_TIMEOUT:
+        # A connected player couldn't recover. Stay paused for a deliberate retry.
+        set_position(room, now, room['pos'], False, False)
+        room['timedOut'] = True
+
+
 def cleanup(now):
     for code, room in list(ROOMS.items()):
         for key, last in list(room['peers'].items()):
             if now - last >= PEER_TIMEOUT:
                 del room['peers'][key]
+                room['sync'].discard(key)
         if not room['peers'] or now - room['created'] >= ROOM_LIFETIME:
             del ROOMS[code]
+        else:
+            check_ready(room, now)
 
 
 def update(data, now):
@@ -47,7 +82,7 @@ def update(data, now):
         if not isinstance(item, str) or not re.fullmatch('[0-9a-f]{32}', item) or length <= 0:
             raise ValueError
     if op == 'create':
-        position = min(length, seconds(data['pos']))
+        initial = min(length, seconds(data['pos']))
         if len(ROOMS) >= MAX_ROOMS:
             return 503, {'error': 'All rooms are busy. Try again later.'}
         while True:
@@ -55,7 +90,8 @@ def update(data, now):
             if code not in ROOMS:
                 break
         ROOMS[code] = dict(peers={}, item=item, duration=length, created=now,
-                           at=now, pos=position, playing=False, seq=1)
+                           at=now, pos=initial, playing=False, seq=1,
+                           sync=set(), waiting=set(), timedOut=False)
     room = ROOMS.get(code)
     if room is None:
         return 404, {'error': 'Room not found. Check the code or create a new room.'}
@@ -66,25 +102,48 @@ def update(data, now):
         if item != room['item'] or abs(length - room['duration']) > 2:
             return 409, {'error': 'Open the same title and version as the other viewers.'}
         key = secrets.token_urlsafe(24)
+        if data.get('sync') is True:
+            room['sync'].add(key)
+            peers[key] = now
+            if room['waiting']:
+                room['waiting'].add(key)
+            elif room['playing']:
+                set_position(room, now, position(room, now), True, True)
     elif key not in peers:
         return 410, {'error': 'You disconnected. Join again with the room code.'}
     if op == 'leave':
         del peers[key]
+        room['sync'].discard(key)
         if not peers:
             del ROOMS[code]
+        else:
+            check_ready(room, now)
         return 200, {}
-    if op == 'set':
+    if op in ('set', 'seek'):
         if type(data['playing']) is not bool:
             raise ValueError
-        room.update(pos=min(seconds(data['pos']), room['duration']), playing=data['playing'],
-                    seq=room['seq'] + 1, at=now)
+        target = seconds(data['pos'])
+        peers[key] = now
+        set_position(room, now, target, data['playing'], key in room['sync'])
+    elif op in ('ready', 'buffer'):
+        if key not in room['sync'] or type(data['seq']) is not int:
+            raise ValueError
+        if data['seq'] == room['seq']:
+            if op == 'ready' and key in room['waiting']:
+                room['waiting'].remove(key)
+                if not room['waiting']:
+                    set_position(room, now, room['pos'], True, False)
+            elif op == 'buffer' and room['playing']:
+                peers[key] = now
+                set_position(room, now, position(room, now), True, True)
     elif op not in ('create', 'join', 'poll'):
         raise ValueError
     peers[key] = now
-    pos = room['pos'] + (now - room['at'] if room['playing'] else 0)
+    pos = position(room, now)
     return 200, dict(room=code, peer=key, count=len(peers), capacity=MAX_VIEWERS,
-                     pos=min(room['duration'], pos), playing=room['playing'] and pos < room['duration'],
-                     seq=room['seq'])
+                     pos=pos, playing=room['playing'] and pos < room['duration'],
+                     seq=room['seq'], waiting=len(room['waiting']),
+                     needsReady=key in room['waiting'], timedOut=room['timedOut'])
 
 
 def serve(path, data):
@@ -93,14 +152,15 @@ def serve(path, data):
         raise ValueError
     op = data['op']
     if not ((path == ENTRY and op in ('create', 'join')) or
-            (path == MEMBER and op in ('poll', 'set', 'leave'))):
+            (path == MEMBER and op in ('poll', 'set', 'seek', 'ready', 'buffer', 'leave'))):
         return 403, {'error': 'Invalid room operation.'}
     with CHANGED:
         status, state = update(data, time.monotonic())
         if status == 200 and op != 'poll':
             CHANGED.notify_all()
         elif (status == 200 and state['seq'] == data.get('seq')
-              and state['count'] == data.get('count')):
+              and state['count'] == data.get('count')
+              and state['waiting'] == data.get('waiting', 0)):
             # Wake on a command rather than adding a whole poll interval to each pause.
             CHANGED.wait(timeout=1.25)
             return update(data, time.monotonic())

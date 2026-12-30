@@ -93,8 +93,13 @@
     el('toggle').toggleAttribute('data-active', !!pair);
     el('code').textContent = pair?.room || '';
     if (!pair) return;
-    el('count').textContent = pair.offline ? '…' : '· ' + pair.count;
+    el('count').textContent = pair.offline ? '…' : pair.waiting ? 'Buffering' : '· ' + pair.count;
     el('members').textContent = pair.count + ' of ' + pair.capacity + ' connected';
+    if (pair.waiting) {
+      el('hint').textContent = 'Waiting for ' + pair.waiting +
+        (pair.waiting === 1 ? ' player' : ' players') + ' to buffer. Playback will resume together.';
+      return;
+    }
     el('hint').textContent = pair.count > 1
       ? 'Everyone here can play, pause and seek. Volume and subtitles stay separate.'
       : 'On the other screen, open LAN Sync and enter this code.';
@@ -126,6 +131,7 @@
     pair = connecting = null;
     if (p) {
       clearTimeout(p.timer);
+      clearInterval(p.watchdog);
       clearTimeout(p.retry);
       endCorrection(p);
       p.pollController?.abort();
@@ -152,45 +158,118 @@
     p.rateTimer = setTimeout(() => endCorrection(p), Math.min(1480, Math.abs(delta) / .065 * 1000));
   }
 
+
+  function setPlaying(p, playing) {
+    const v = video;
+    if (v.paused !== playing || (playing && p.blocked)) return;
+    p.transition = playing ? 'play' : 'pause';
+    p.until = clock() + 3000;
+    if (!playing) v.pause();
+    else v.play().catch(error => {
+      if (pair !== p || error.name === 'AbortError' || p.transition !== 'play') return;
+      p.blocked = true;
+      p.transition = null;
+      note('Press Play in Jellyfin to let this browser start the video.');
+      show();
+    });
+  }
+
+  function move(p, target) {
+    // Retain ownership until seeked, even on a slow or restarted HLS stream.
+    p.seekTarget = target;
+    p.cooldown = clock() + 3000;
+    video.currentTime = target;
+  }
+
+  function reportReady(p) {
+    const v = video;
+    if (!p || p !== pair || !p.waiting || !p.needsReady || p.readySeq === p.seq ||
+        p.sending || p.pending || loading || v.seeking || v.readyState < 3 ||
+        Math.abs(v.currentTime - p.target) > .4) return;
+    const seq = p.readySeq = p.seq;
+    post({op:'ready', room:p.room, peer:p.peer, seq}).then(r => {
+      if (pair === p && seq === p.seq) apply(p, r, 0);
+    }).catch(err => {
+      if (pair !== p || seq !== p.seq) return;
+      p.readySeq = null;
+      fail(p, err);
+    });
+  }
+
   function apply(p, r, lag) {
     const v = video;
     if (pair !== p || !v || p.pending || p.sending || r.seq < p.seq) return;
     if (native()) { leave(); return; }
     const changed = r.seq !== p.seq;
-    if (r.count !== p.count || p.offline) {
-      if (p.offline) note();
+    if (p.offline || changed || p.count !== r.count || p.waiting !== r.waiting) {
+      if (p.offline || p.timedOut) note();
       p.offline = false;
       p.count = r.count;
+      p.waiting = r.waiting || 0;
+      p.timedOut = r.timedOut;
       render();
+      if (r.timedOut && changed) {
+        note('Buffering took too long. Close this panel and press Play to try again.');
+        show();
+      }
     }
-    if (loading || v.seeking || !v.readyState || !Number.isFinite(v.duration)) return;
+    if (loading || !v.readyState || !Number.isFinite(v.duration)) return;
     p.seq = r.seq;
+    p.wantsPlay = r.playing || !!r.waiting;
     const target = Math.min(v.duration, r.pos + (r.playing ? lag : 0));
     const drift = Math.abs(v.currentTime - target);
+    if (changed) {
+      p.lastProgress = clock();
+      p.lastTime = v.currentTime;
+      p.retried = false;
+      p.target = target;
+    }
+    if (r.waiting) {
+      p.needsReady = r.needsReady;
+      endCorrection(p);
+      setPlaying(p, false);
+      // A newer target must interrupt an older, unfinished seek.
+      if (changed && drift > .075) move(p, target);
+      reportReady(p);
+      return;
+    }
+    if (v.seeking && !changed) return;
     if (!changed && r.playing && !v.paused && v.readyState >= 3 && drift > .075 && drift <= .65) {
       correct(p, target - v.currentTime);
     } else {
       endCorrection(p);
     }
-    // Avoid chasing jitter or repeatedly restarting a buffering transcode.
     if (drift > (r.playing ? (changed ? .18 : .65) : .075) &&
         (changed || !r.playing || (v.readyState >= 3 && clock() > p.cooldown))) {
-      p.seekTarget = target;
-      p.seekUntil = clock() + 8000;
-      p.cooldown = clock() + 3000;
-      v.currentTime = target;
+      move(p, target);
     }
-    if (r.playing === v.paused && !p.blocked) {
-      p.transition = r.playing ? 'play' : 'pause';
-      p.until = clock() + 3000;
-      if (!r.playing) v.pause();
-      else v.play().catch(error => {
-        if (pair !== p || error.name === 'AbortError') return;
-        p.blocked = true;
-        p.transition = null;
-        note('Press Play in Jellyfin to let this browser start the video.');
-        show();
-      });
+    setPlaying(p, r.playing);
+  }
+
+  function monitor(p) {
+    if (p !== pair || p.sending || p.pending || p.offline || loading || p.blocked || native()) return;
+    const v = video;
+    const now = clock();
+    if (p.waiting) {
+      reportReady(p);
+      // A stalled media pipeline can miss canplay. Retry the same target once,
+      // without issuing another room seek or advancing the room clock.
+      if (p.needsReady && p.readySeq !== p.seq && !p.retried &&
+          now - p.lastProgress > 6500 && v.readyState > 0) {
+        p.retried = true;
+        move(p, p.target);
+      }
+      return;
+    }
+    if (!p.wantsPlay || v.paused || v.ended) return;
+    if (Math.abs(v.currentTime - p.lastTime) > .025) {
+      p.lastTime = v.currentTime;
+      p.lastProgress = now;
+    } else if (now - p.lastProgress > (v.readyState < 3 ? 650 : 2200)) {
+      // Let short network hiccups pass. For sustained stalls, freeze the group
+      // where the room clock is now, then prepare everyone at that point.
+      p.lastProgress = now;
+      queue(p, {op:'buffer', seq:p.seq});
     }
   }
   function fail(p, error) {
@@ -211,7 +290,7 @@
     const serial = p.serial;
     p.pollController = new AbortController();
     try {
-      const r = await post({op:'poll', room:p.room, peer:p.peer, seq:p.seq, count:p.count}, null, p.pollController);
+      const r = await post({op:'poll', room:p.room, peer:p.peer, seq:p.seq, count:p.count, waiting:p.waiting}, null, p.pollController);
       // A long poll carries the position at response time, not at request time.
       if (serial === p.serial) apply(p, r, clock() - start < 180 ? (clock() - start) / 2000 : 0);
     } catch (error) { fail(p, error); }
@@ -221,20 +300,27 @@
       if (p === pair) p.timer = setTimeout(() => poll(p), p.offline ? 1700 : 55);
     }
   }
+
+  function queue(p, command) {
+    endCorrection(p);
+    p.serial++;
+    p.pending = command;
+    sendCommand(p);
+  }
   async function sendCommand(p) {
     if (p !== pair || p.sending || !p.pending) return;
     clearTimeout(p.retry);
-    p.pending = false;
+    const command = p.pending;
+    p.pending = null;
     p.sending = true;
     const start = clock();
     try {
-      const r = await post({op:'set', room:p.room, peer:p.peer,
-        pos:video.currentTime, playing:!video.paused});
+      const r = await post({room:p.room, peer:p.peer, ...command});
       p.sending = false;
       if (pair === p && !p.pending) apply(p, r, Math.min((clock() - start) / 2000, .25));
     } catch (error) {
       fail(p, error);
-      if (pair === p) p.pending = true;
+      if (pair === p && !p.pending) p.pending = command;
     } finally {
       p.sending = false;
       if (p === pair && p.pending) p.retry = setTimeout(() => sendCommand(p), p.offline ? 1700 : 0);
@@ -242,24 +328,23 @@
   }
   function localCommand(e) {
     const p = pair;
-    if (!p || e.target !== video || native() || !video.readyState || !Number.isFinite(video.duration)) return;
-    if (e.type === 'seeked') {
-      if (clock() < p.seekUntil && Math.abs(video.currentTime - p.seekTarget) < 1) {
-        p.seekUntil = 0;
-        return;
-      }
+    if (!p || e.target !== video || native() || loading || video.ended ||
+        !Number.isFinite(video.duration) || !Number.isFinite(video.currentTime)) return;
+    const seeking = e.type === 'seeking';
+    if (seeking) {
+      if (p.seekTarget != null && Math.abs(video.currentTime - p.seekTarget) < 1) return;
+      p.seekTarget = null;
     } else if (e.type === p.transition && clock() < p.until) {
       p.transition = null;
       return;
     }
-    if (video.ended || loading) return;
-    endCorrection(p);
     if (p.blocked) { p.blocked = false; note(); }
-    p.serial++;
-    p.pending = true;
-    sendCommand(p);
+    // Publish immediately, even with HAVE_METADATA during buffering. Temporary
+    // pauses during preparation must not turn a rapid second seek into a pause.
+    const playing = seeking ? (!video.paused || p.wantsPlay) : e.type === 'play';
+    p.wantsPlay = playing;
+    queue(p, {op:seeking ? 'seek' : 'set', pos:video.currentTime, playing});
   }
-
   async function currentItem() {
     const api = window.ApiClient;
     if (!api?.getCurrentUserId() || !api.accessToken() ||
@@ -291,7 +376,7 @@
       if (ticket !== connecting || v !== video || native()) return;
       const token = window.ApiClient.accessToken();
       // Only the nginx auth subrequest sees this header. The room server never does.
-      const r = await post({op, item, room:el('pin').value, pos:v.currentTime, duration:v.duration},
+      const r = await post({op, item, sync:true, room:el('pin').value, pos:v.currentTime, duration:v.duration},
         'MediaBrowser Token="' + token + '"');
       if (ticket !== connecting || v !== video || native()) {
         notifyLeave(r);
@@ -299,6 +384,7 @@
       }
       const p = pair = {room:r.room, peer:r.peer, count:r.count, capacity:r.capacity,
         duration:v.duration, item, seq:-1, serial:0, cooldown:0};
+      p.watchdog = setInterval(() => monitor(p), 300);
       el('pin').value = '';
       if (op === 'join') panel.close();
       apply(p, r, 0);
@@ -367,7 +453,13 @@
       video = v;
       binding = new AbortController();
       const opts = {signal:binding.signal};
-      for (const type of ['play','pause','seeked']) v.addEventListener(type, localCommand, opts);
+      for (const type of ['play','pause','seeking']) v.addEventListener(type, localCommand, opts);
+      v.addEventListener('seeked', () => {
+        if (!pair) return;
+        if (!v.seeking) pair.seekTarget = null;
+        reportReady(pair);
+      }, opts);
+      v.addEventListener('canplay', () => reportReady(pair), opts);
       v.addEventListener('emptied', () => { loading = !!pair; }, opts);
       v.addEventListener('loadedmetadata', () => checkReload(v), opts);
       v.addEventListener('ratechange', () => {

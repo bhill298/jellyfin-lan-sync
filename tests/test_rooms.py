@@ -102,3 +102,77 @@ class Rooms(unittest.TestCase):
             time.sleep(.03)
             rooms.serve(rooms.MEMBER, dict(member, op='set', pos=40, playing=False))
             self.assertEqual(poll.result(.9)[1]['pos'], 40)
+
+    def synced_room(self):
+        def enter(op, code=''):
+            return rooms.update(dict(op=op, sync=True, item=self.item, duration=7200,
+                                     pos=5, room=code), 0)[1]
+        first = enter('create')
+        self.room = first['room']
+        return first, enter('join', self.room)
+
+    def send(self, peer, op, now, **options):
+        status, data = rooms.update(dict(room=self.room, peer=peer['peer'], op=op, **options), now)
+        self.assertEqual(status, 200)
+        return data
+
+    def test_seeking_freezes_the_clock_until_everyone_is_ready(self):
+        first, second = self.synced_room()
+        target = self.send(first, 'seek', 1, pos=190, playing=True)
+        self.assertEqual(target['waiting'], 2)
+        ready = self.send(second, 'ready', 2, seq=target['seq'])
+        self.assertFalse(ready['needsReady'])
+        self.assertFalse(ready['playing'])
+        self.assertEqual(self.poll(first, 4)[1]['pos'], 190)
+        self.assertEqual(self.send(second, 'ready', 5, seq=target['seq'])['waiting'], 1)
+        released = self.send(first, 'ready', 6, seq=target['seq'])
+        self.assertTrue(released['playing'])
+        self.assertEqual(self.poll(second, 9)[1]['pos'], 193)
+
+    def test_late_ready_cannot_release_new_seek_or_undo_pause(self):
+        first, second = self.synced_room()
+        a = self.send(first, 'seek', 1, pos=10, playing=True)
+        b = self.send(second, 'seek', 2, pos=450, playing=True)
+        self.send(first, 'ready', 3, seq=b['seq'])
+        stale = self.send(second, 'ready', 4, seq=a['seq'])
+        self.assertEqual((stale['waiting'], stale['pos']), (1, 450))
+        self.send(first, 'set', 5, pos=450, playing=False)
+        self.assertFalse(self.send(second, 'ready', 6, seq=b['seq'])['playing'])
+        self.send(second, 'seek', 7, pos=90, playing=False)
+        self.assertEqual(self.poll(first, 10)[1]['pos'], 90)
+
+    def test_rebuffer_and_peer_exit(self):
+        first, second = self.synced_room()
+        start = self.send(first, 'set', 1, pos=7, playing=True)
+        self.send(second, 'ready', 1.2, seq=start['seq'])
+        go = self.send(first, 'ready', 2, seq=start['seq'])
+        self.assertTrue(go['playing'])
+        hold = self.send(second, 'buffer', 5, seq=go['seq'])
+        self.assertEqual((hold['waiting'], hold['pos']), (2, 10))
+        self.send(first, 'ready', 6, seq=hold['seq'])
+        self.send(second, 'leave', 7)
+        self.assertEqual(self.poll(first, 10)[1]['pos'], 13)
+
+    def test_offline_viewer_does_not_block_playback_but_can_return(self):
+        first, second = self.synced_room()
+        state = self.send(first, 'seek', 1, pos=40, playing=True)
+        self.send(first, 'ready', 2, seq=state['seq'])
+        self.assertTrue(self.poll(first, 9)[1]['playing'])
+        self.assertEqual(self.poll(second, 11)[1]['pos'], 42)
+
+    def test_buffer_timeout_pauses_and_allows_retry(self):
+        first, second = self.synced_room()
+        self.send(first, 'seek', 1, pos=77, playing=True)
+        for t in range(2, 32):
+            self.poll(first, t)
+            self.poll(second, t)
+        timeout = self.poll(first, 32)[1]
+        self.assertEqual((timeout['waiting'], timeout['timedOut'], timeout['playing']), (0, True, False))
+        retry = self.send(second, 'set', 33, pos=77, playing=True)
+        self.assertEqual((retry['waiting'], retry['timedOut']), (2, False))
+
+    def test_legacy_clients_do_not_owe_ready_reports(self):
+        peer = self.join(sync=True)[1]
+        state = self.send(peer, 'seek', 3, pos=82, playing=True)
+        self.assertEqual(state['waiting'], 1)
+        self.assertTrue(self.send(peer, 'ready', 4, seq=state['seq'])['playing'])

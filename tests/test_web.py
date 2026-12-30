@@ -19,10 +19,19 @@ HTML = """
 <div class="videoPlayerContainer"><video></video></div>
 <script>
 const v = document.querySelector('video');
-let pos = 5, paused = true;
+let pos = 5, paused = true, seeking = false, state = 4, hold = false;
+function ready() {
+  seeking = false; state = 4;
+  v.dispatchEvent(new Event('seeked'));
+  v.dispatchEvent(new Event('canplay'));
+}
 Object.defineProperties(v, {
-  currentTime: {get:()=>pos, set:n=>{pos=n;v.dispatchEvent(new Event('seeked'));}},
-  paused: {get:()=>paused}, readyState:{get:()=>4}, duration:{get:()=>600}
+  currentTime: {get:()=>pos, set:n=>{
+    pos=n;seeking=true;state=1;
+    v.dispatchEvent(new Event('seeking'));
+    if (!hold) ready();
+  }},
+  paused: {get:()=>paused}, seeking:{get:()=>seeking}, readyState:{get:()=>state}, duration:{get:()=>600}
 });
 v.play = async () => {paused=false;v.dispatchEvent(new Event('play'));};
 v.pause = () => {paused=true;v.dispatchEvent(new Event('pause'));};
@@ -109,4 +118,63 @@ class Web(unittest.TestCase):
         self.toggle.click()
         self.page.locator('#leave').click()
         self.assertEqual(self.page.evaluate('()=>v.playbackRate'), 1)
+        self.assertFalse(self.errors)
+
+    def second_viewer(self):
+        self.create()
+        self.page.locator('#close').click()
+        code = next(iter(rooms.ROOMS))
+        _, peer = rooms.update(dict(op='join', room=code, item='a'*32, duration=600,
+                                    sync=True), time.monotonic())
+        return rooms.ROOMS[code], dict(room=code, peer=peer['peer'])
+
+    def wait_until(self, predicate):
+        for _ in range(100):
+            if predicate():
+                return
+            self.page.wait_for_timeout(25)
+        self.fail('Timed out waiting for a room transition')
+
+    def test_seek_announced_while_buffering_and_playing_intent_kept(self):
+        room, peer = self.second_viewer()
+        self.page.evaluate('()=>{hold=true;paused=false;v.currentTime=30}')
+        self.wait_until(lambda: room['pos'] == 30 and len(room['waiting']) == 2)
+        self.assertTrue(self.page.evaluate('()=>v.seeking && v.paused'))
+        first = room['seq']
+        self.page.evaluate('()=>{v.currentTime=250}')
+        self.wait_until(lambda: room['pos'] == 250 and room['seq'] > first)
+        rooms.update(dict(peer, op='ready', seq=first), time.monotonic())
+        self.page.evaluate('ready()')
+        self.wait_until(lambda: room['waiting'] == {peer['peer']})
+        self.assertTrue(self.page.evaluate('v.paused'))
+        rooms.update(dict(peer, op='ready', seq=room['seq']), time.monotonic())
+        self.page.wait_for_function('()=>!v.paused')
+        self.assertFalse(self.errors)
+
+    def test_new_target_interrupts_remote_seek_without_echo(self):
+        room, peer = self.second_viewer()
+        self.page.evaluate('hold=true')
+        for pos in (40, 310):
+            response = rooms.update(dict(peer, op='seek', pos=pos, playing=False), time.monotonic())[1]
+            self.page.wait_for_function('target=>v.currentTime===target && v.seeking', arg=pos)
+        self.page.evaluate('ready()')
+        self.page.wait_for_timeout(180)
+        self.assertEqual(room['seq'], response['seq'])
+        self.assertTrue(self.page.evaluate('v.paused'))
+        self.assertFalse(self.errors)
+
+    def test_stalled_player_recovers_while_group_clock_is_frozen(self):
+        room, peer = self.second_viewer()
+        self.page.evaluate('v.play()')
+        self.wait_until(lambda: room['waiting'] == {peer['peer']})
+        rooms.update(dict(peer, op='ready', seq=room['seq']), time.monotonic())
+        self.page.wait_for_function('()=>!v.paused')
+        self.page.evaluate('()=>{state=2;hold=true;v.dispatchEvent(new Event("waiting"))}')
+        self.wait_until(lambda: len(room['waiting']) == 2)
+        self.assertFalse(room['playing'])
+        rooms.update(dict(peer, op='ready', seq=room['seq']), time.monotonic())
+        self.page.wait_for_function('()=>v.paused')
+        self.page.evaluate('ready()')
+        self.page.wait_for_function('()=>!v.paused')
+        self.assertTrue(room['playing'])
         self.assertFalse(self.errors)
